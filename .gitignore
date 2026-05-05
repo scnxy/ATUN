@@ -1,0 +1,50 @@
+# Data
+*.pth
+*.ckpt
+*.lmdb/
+*.nii
+*.nii.gz
+
+# Data files
+*.csv
+*.xlsx
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments
+venv/
+env/
+.venv/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Project-specific IDE
+.arts/
+.codeartsdoer/
+
+# Results (generated at runtime)
+results/
+outputs/
+checkpoints/
+predictions/
+
+# Logs
+*.log
+logs/
