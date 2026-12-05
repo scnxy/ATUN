@@ -9,9 +9,14 @@ from monai import transforms
 from scipy import ndimage
 
 
-def downsample_4x_3d(img, factor=4,annotation=False):
-    # 获取原始图像的维度
-    
+def downsample_4x_3d(img, factor=4, annotation=False):
+    """Simulate clinical thick-slice MRI via 4-slice averaging along the axial (I-S) axis.
+
+    In standardized MNI152 (91, 109, 91) orientation (X=L-R, Y=P-A, Z=I-S),
+    averaging consecutive groups of `factor=4` slices along axis 2 (the Z /
+    inferior-superior axis) approximates 4.0-5.0 mm clinical slice thickness
+    before resizing back to the standardized 2 mm grid.
+    """
     depth, height, width = img.shape
 
     # 计算新的深度、高度和宽度，使其可以整除 factor
@@ -740,3 +745,71 @@ class DanRBADataset(Dataset):
         sample = img, label
 
         return sample
+
+
+class ClinicalMRIDataset(Dataset):
+    """Generic LMDB dataset for clinical FLAIR / T1w fine-tuning and evaluation.
+
+    Supports both pickled/zlib-compressed volumes and raw float32 buffers stored
+    under keys `{subjid}`, `{subjid}_{cat}`, or `{subjid}{cat}`.
+    """
+
+    def __init__(self, df: pd.DataFrame, env: lmdb.Environment, cat: str = "flair", train: bool = False, shape=(91, 109, 91)):
+        import pickle
+        import zlib
+        self._pickle = pickle
+        self._zlib = zlib
+        self.df = df.reset_index(drop=True)
+        self.env = env
+        self.cat = cat
+        self.train = train
+        self.shape = list(shape)
+
+        id_col = "subjid" if "subjid" in self.df.columns else ("Subject ID" if "Subject ID" in self.df.columns else self.df.columns[0])
+        self.ids = self.df[id_col].astype(str).tolist()
+        self.ages = pd.to_numeric(self.df["age"], errors="coerce").values.astype(np.float32)
+
+        self.train_transforms = transforms.Compose([
+            transforms.Resize(spatial_size=self.shape),
+            transforms.RandFlip(prob=0.5, spatial_axis=0),
+            transforms.RandGaussianNoise(prob=0.2, std=0.03),
+            transforms.NormalizeIntensity(nonzero=True, channel_wise=True),
+        ])
+        self.test_transforms = transforms.Compose([
+            transforms.Resize(spatial_size=self.shape),
+            transforms.NormalizeIntensity(nonzero=True, channel_wise=True),
+        ])
+
+    def __len__(self):
+        return len(self.ids)
+
+    def _load_volume(self, sid: str) -> np.ndarray:
+        candidates = [sid, f"{sid}_{self.cat}", f"{sid}{self.cat}", f"{sid}_{self.cat.upper()}", f"{sid}{self.cat.upper()}"]
+        with self.env.begin(write=False) as txn:
+            buf = None
+            for k in candidates:
+                buf = txn.get(k.encode())
+                if buf is not None:
+                    break
+        if buf is None:
+            raise KeyError(f"Subject key not found in LMDB for id={sid!r} (tried {candidates})")
+        try:
+            arr = self._pickle.loads(self._zlib.decompress(buf))
+        except Exception:
+            arr = np.frombuffer(buf, dtype=np.float32).copy().reshape(91, 109, 91)
+        arr = np.asarray(arr, dtype=np.float32)
+        if arr.ndim == 3:
+            arr = np.expand_dims(arr, 0)
+        return arr
+
+    def __getitem__(self, index):
+        img = torch.from_numpy(self._load_volume(self.ids[index]))
+        img = self.train_transforms(img) if self.train else self.test_transforms(img)
+        label = torch.tensor([float(self.ages[index])], dtype=torch.float32)
+        return img, label
+
+
+# Backward-compatible aliases for legacy fine-tuning imports
+dataGeneratorADNI = ClinicalMRIDataset
+dataGeneratorClinal = ClinicalMRIDataset
+dataGeneratorClinalHighTrainDistill = ClinicalMRIDataset

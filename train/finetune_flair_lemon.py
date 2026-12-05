@@ -1,222 +1,138 @@
-"""
-ATUND Model Fine-tuning Script
-Version: 2.2 (Integrated CSV T1w Column)
+"""Stage-2 lightweight cross-modality fine-tuning on LEMON FLAIR (Section 2.6 & Table 4).
+
+Protocol:
+- Initializes from Stage-1 fold-1 ATUN-S weights.
+- Fine-tunes exclusively on the LEMON 3D SPACE FLAIR subset (n=116) using
+  chronological age alone while updating ONLY Conv1 and Conv2.
+- Evaluates out-of-sample accuracy (MAE, RMSE, Pearson's r, R^2, signed bias)
+  on the completely disjoint LEMON 2D axial FLAIR cohort (n=110).
 """
 
-import torch
-import logging
+import argparse
 import os
+import sys
+from pathlib import Path
+from typing import Dict
+
+import lmdb
 import numpy as np
 import pandas as pd
-import lmdb
-from typing import Dict
-from pathlib import Path
-from dataclasses import dataclass
-from tqdm import tqdm
-from scipy import stats
+import torch
 from accelerate import Accelerator
+from sklearn.metrics import r2_score
 from torch.utils.data import DataLoader
-from scipy.stats import pearsonr, ttest_rel
 
-import sys, os
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-from models.atun import UNetWithTransformerEncoder
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+from models.atun import UNetWithTransformerEncoder, freeze_except_first_two_conv_layers
 from models.datasets import dataGeneratorClinalHighTrainDistill
 
-@dataclass
-class TrainingConfig:
-    train_path: str = "/home/CaoJiaxiang/lmdbData/LEMON/Flair/data_highres.csv"
-    test_path: str = "/home/CaoJiaxiang/lmdbData/LEMON/Flair/data_lowres.csv"
-    lmdb_path: str = "/home/CaoJiaxiang/lmdbData/LEMON/Flair"
-    
-    pretrained_weights: str = "/home/CaoJiaxiang/pths/checkpoint_T1w_4to1_axial_fold1.pth"
-    save_path: str = "/home/CaoJiaxiang/pths/temp_nouse_LEMON/checkpoint_T1w_4to1_fold1.pth"
-    
-    batch_size: int = 4
-    epochs: int = 100
-    learning_rate: float = 1e-3
-    weight_decay: float = 1e-2
-    scheduler_params: Dict = None
-    
-    log_file: str = "LEMON.log"
-    visualization_dir: str = "/home/CaoJiaxiang/Rend/ba_for_paper/visualization"
-    save_predictions: bool = True
 
-    def __post_init__(self):
-        os.makedirs(os.path.dirname(self.save_path), exist_ok=True)
-        self.scheduler_params = self.scheduler_params or {
-            "T_0": 30,
-            "T_mult": 2,
-            "eta_min": 1e-5
-        }
-
-class Trainer:
-    def __init__(self, config: TrainingConfig):
-        self.config = config
-        self.accelerator = Accelerator(
-            log_with="tensorboard",
-            project_dir="logs",
-            split_batches=True
-        )
-        
-        self._setup_logging()
-        self._prepare_data()
-        self._init_model()
-        self._init_optimizer()
-        self._prepare_visualization()
-        self.criterion = torch.nn.MSELoss()
-
-    def _setup_logging(self):
-        logging.basicConfig(
-            filename=self.config.log_file,
-            level=logging.INFO,
-            format="%(asctime)s - %(levelname)s - %(message)s",
-            datefmt="%Y-%m-%d %H:%M:%S"
-        )
-        self.logger = logging.getLogger(__name__)
-
-    def _init_lmdb(self) -> lmdb.Environment:
-        return lmdb.open(self.config.lmdb_path, readonly=True, lock=False, readahead=False, meminit=False)
-
-    def _prepare_data(self):
-        train_df = pd.read_csv(self.config.train_path)
-        val_df = pd.read_csv(self.config.test_path)
-        
-        lmdb_env = self._init_lmdb()
-        # 注意：请确保你的 dataGeneratorClinalHighTrainDistill 的 __getitem__ 
-        # 返回的是 (image, age, tag, t1w_value)
-        self.train_dataset = dataGeneratorClinalHighTrainDistill(train_df, lmdb_env, cat="flair", train=True)
-        self.val_dataset = dataGeneratorClinalHighTrainDistill(val_df, lmdb_env, cat="flair")
-        
-        self.train_loader = DataLoader(self.train_dataset, batch_size=self.config.batch_size, shuffle=True, num_workers=0, pin_memory=True)
-        self.val_loader = DataLoader(self.val_dataset, batch_size=self.config.batch_size, num_workers=0, pin_memory=True)
-
-    def _init_model(self):
-        self.model = UNetWithTransformerEncoder(32, 8, 6, 512, 0.1)
-        try:
-            state_dict = torch.load(self.config.pretrained_weights, map_location="cpu")
-            self.model.load_state_dict(state_dict["model_state_dict"] if "model_state_dict" in state_dict else state_dict)
-            self.logger.info("Successfully loaded pretrained weights")
-        except Exception as e:
-            self.logger.error(f"Error loading weights: {str(e)}")
-            raise
-
-    def _init_optimizer(self):
-        self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=self.config.learning_rate, weight_decay=self.config.weight_decay)
-        self.scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(self.optimizer, **self.config.scheduler_params)
-        
-        # 冻结逻辑
-        for param in self.model.parameters(): param.requires_grad = False
-        for param in self.model.AttU_Net.Conv1.parameters(): param.requires_grad = True
-        for param in self.model.AttU_Net.Conv2.parameters(): param.requires_grad = True
-
-        self.model, self.optimizer, self.train_loader, self.val_loader = self.accelerator.prepare(
-            self.model, self.optimizer, self.train_loader, self.val_loader
-        )
-
-    def _prepare_visualization(self):
-        if self.accelerator.is_main_process:
-            Path(self.config.visualization_dir).mkdir(exist_ok=True, parents=True)
-
-    def train(self):
-        best_mae = float("inf")
-        best_t1w_r = -1.0 
-        
-        for epoch in range(self.config.epochs):
-            self.model.train()
-            for batch in self.train_loader:
-                self.optimizer.zero_grad()
-                # 即使训练集有 t1w，训练阶段通常不需要，直接取前两个
-                images, ages = batch[0], batch[-1]
-                pred_ages = self.model(images).squeeze()
-                loss = self.criterion(pred_ages, ages.squeeze())
-                self.accelerator.backward(loss)
-                self.optimizer.step()
-
-            val_metrics = self.validate(epoch)
-            self.scheduler.step()
-            
-            if val_metrics["mae_all"] < best_mae:
-                best_mae = val_metrics["mae_all"]
-                self.save_model()
-            
-            if val_metrics["r_all_t1w"] > best_t1w_r:
-                best_t1w_r = val_metrics["r_all_t1w"]
-                self.accelerator.print(f"[*] New highest T1w Correlation: {best_t1w_r:.4f} at Epoch {epoch+1}")
-
-    @torch.no_grad()
-    def validate(self, epoch) -> Dict[str, float]:
-        self.model.eval()
-        all_preds, all_ages, all_tags, all_t1w = [], [], [], []
-        
-        for batch in self.val_loader:
-            images, ages, tags, t1w_vals = batch # 直接从 batch 获取 t1w
-            pred_ages = self.model(images).squeeze()
-            
-            # 收集所有数据以计算相关性
-            preds, ages, tags, t1w_vals = self.accelerator.gather_for_metrics((pred_ages, ages, tags, t1w_vals))
-            
-            all_preds.append(preds.cpu().float().numpy())
-            all_ages.append(ages.cpu().float().numpy())
-            all_tags.append(tags.cpu().long().numpy()) 
-            all_t1w.append(t1w_vals.cpu().float().numpy())
-
-        preds = np.concatenate(all_preds).flatten()
-        ages = np.concatenate(all_ages).flatten()
-        tags = np.concatenate(all_tags).flatten()
-        t1ws = np.concatenate(all_t1w).flatten()
+def compute_age_metrics(preds: np.ndarray, ages: np.ndarray) -> Dict[str, float]:
+    preds = np.asarray(preds, dtype=np.float64).reshape(-1)
+    ages = np.asarray(ages, dtype=np.float64).reshape(-1)
+    err = preds - ages
+    return {
+        "mae": float(np.mean(np.abs(err))),
+        "rmse": float(np.sqrt(np.mean(err ** 2))),
+        "r": float(np.corrcoef(preds, ages)[0, 1]) if len(preds) > 1 else 0.0,
+        "r2": float(r2_score(ages, preds)) if len(preds) > 1 else 0.0,
+        "bias": float(np.mean(err)),
+    }
 
 
-        results_df = pd.DataFrame({
-            'pred': preds,
-            'true': ages,
-            'group': tags,
-            't1w_ref': t1ws
-        })
-        
-        metrics = {"mae_all": np.mean(np.abs(preds - ages))}
-        metrics["r_all_t1w"] = np.corrcoef(preds, t1ws)[0, 1] if len(preds) > 1 else 0.0
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Stage-2 lightweight 2-layer FLAIR fine-tuning on LEMON")
+    parser.add_argument("--train-csv", type=str, required=True, help="CSV of LEMON 3D SPACE FLAIR subset (n=116)")
+    parser.add_argument("--test-csv", type=str, required=True, help="CSV of disjoint LEMON 2D FLAIR subset (n=110)")
+    parser.add_argument("--lmdb-path", type=str, required=True, help="LEMON FLAIR LMDB path")
+    parser.add_argument("--pretrained-weights", type=str, required=True, help="Stage-1 fold-1 ATUN-S checkpoint")
+    parser.add_argument("--save-path", type=str, default="./checkpoints/atun_s_lemon_flair.pth")
+    parser.add_argument("--pred-csv", type=str, default="./checkpoints/lemon_2d_flair_preds.csv")
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--epochs", type=int, default=100)
+    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--weight-decay", type=float, default=1e-2)
+    return parser.parse_args()
 
-        if self.accelerator.is_main_process:
-            self.accelerator.print(f"\n--- Epoch {epoch+1} Evaluation Summary ---")
-            
-            for group_name, group_data in results_df.groupby('group'):
-                p, t, t1 = group_data['pred'].values, group_data['true'].values, group_data['t1w_ref'].values
-                _, p_val = ttest_rel(p, t1)
-                # --- 新增：打印每组具体的预测结果，方便复制粘贴 ---
-                print(f"\n# Data for Group: {group_name}")
-                print(f"y_pred_{group_name} = {p.tolist()}")
-                print(f"y_true_{group_name} = {t.tolist()}")
-                print(f"y_t1w_{group_name} = {t1.tolist()}")
-                # ----------------------------------------------
 
-                mae = np.mean(np.abs(p - t1))
-                metrics[f"{group_name}_mae"] = mae
-                
-                if len(p) > 1:
-                    r_t1w, p_t1w = stats.pearsonr(p, t1)
-                    metrics[f"{group_name}_r_t1w"] = r_t1w
-                    self.accelerator.print(f"  Group {group_name} | MAE: {mae:.4f} | T1w-Corr: {r_t1w:.4f},ttest_rel_p: {p_val}")
-                
-            # 保存预测结果 CSV
-            if self.config.save_predictions:
-                results_df.to_csv(Path(self.config.visualization_dir) / f"preds_epoch{epoch+1}.csv", index=False)
+def main() -> None:
+    args = parse_args()
+    os.makedirs(os.path.dirname(os.path.abspath(args.save_path)), exist_ok=True)
+    accelerator = Accelerator(split_batches=True)
+    env = lmdb.open(args.lmdb_path, readonly=True, lock=False, readahead=False, meminit=False)
 
-        return metrics
+    train_df = pd.read_csv(args.train_csv)
+    val_df = pd.read_csv(args.test_csv)
+    train_ds = dataGeneratorClinalHighTrainDistill(train_df, env, cat="flair", train=True)
+    val_ds = dataGeneratorClinalHighTrainDistill(val_df, env, cat="flair", train=False)
 
-    def save_model(self):
-        model = self.accelerator.unwrap_model(self.model)
-        torch.save(model.state_dict(), self.config.save_path)
+    train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=0, pin_memory=True)
+    val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, num_workers=0, pin_memory=True)
+
+    model = UNetWithTransformerEncoder(d_model=32, nhead=8, num_layers=6, dim_feedforward=512, dropout=0.1)
+    ckpt = torch.load(args.pretrained_weights, map_location="cpu")
+    sd = ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt else ckpt
+    sd = {k.replace("module.", ""): v for k, v in sd.items()}
+    model.load_state_dict(sd, strict=True)
+
+    trainable, total = freeze_except_first_two_conv_layers(model)
+    accelerator.print(f"Trainable parameters (Conv1+Conv2 only): {trainable:,} / {total:,}")
+
+    optimizer = torch.optim.AdamW(
+        [p for p in model.parameters() if p.requires_grad],
+        lr=args.lr,
+        weight_decay=args.weight_decay,
+    )
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(optimizer, T_0=30, T_mult=2, eta_min=1e-5)
+    criterion = torch.nn.MSELoss()
+
+    model, optimizer, train_loader, val_loader = accelerator.prepare(model, optimizer, train_loader, val_loader)
+
+    best_mae = float("inf")
+    best_metrics = {}
+    for epoch in range(args.epochs):
+        model.train()
+        for batch in train_loader:
+            images, ages = batch[0], batch[1]
+            optimizer.zero_grad()
+            preds = model(images).view(-1)
+            loss = criterion(preds, ages.view(-1))
+            accelerator.backward(loss)
+            optimizer.step()
+        scheduler.step()
+
+        model.eval()
+        all_preds, all_ages = [], []
+        with torch.no_grad():
+            for batch in val_loader:
+                images, ages = batch[0], batch[1]
+                preds = model(images).view(-1)
+                g_p, g_a = accelerator.gather_for_metrics((preds, ages.view(-1)))
+                all_preds.append(g_p.cpu().numpy())
+                all_ages.append(g_a.cpu().numpy())
+
+        preds_np = np.concatenate(all_preds)
+        ages_np = np.concatenate(all_ages)
+        metrics = compute_age_metrics(preds_np, ages_np)
+
+        if metrics["mae"] < best_mae:
+            best_mae = metrics["mae"]
+            best_metrics = metrics
+            if accelerator.is_main_process:
+                torch.save(accelerator.unwrap_model(model).state_dict(), args.save_path)
+                Path(args.pred_csv).parent.mkdir(parents=True, exist_ok=True)
+                pd.DataFrame({"age": ages_np, "pred_atun_s": preds_np}).to_csv(args.pred_csv, index=False)
+
+        if accelerator.is_main_process and ((epoch + 1) % 20 == 0 or epoch == 0):
+            accelerator.print(
+                f"Epoch {epoch + 1:03d}/{args.epochs} | "
+                f"2D FLAIR MAE={metrics['mae']:.2f} RMSE={metrics['rmse']:.2f} "
+                f"r={metrics['r']:.3f} R2={metrics['r2']:.3f} bias={metrics['bias']:+.2f}"
+            )
+
+    if accelerator.is_main_process:
+        accelerator.print(f"\nBest LEMON 2D FLAIR metrics: {best_metrics}")
+
 
 if __name__ == "__main__":
-    configs = [{"lr": 1.1e-2, "bs": 4}]
-    # configs = [{"lr": 1e-2, "bs": 4}] 取了old
-
-    for i, c in enumerate(configs):
-        cfg = TrainingConfig(
-            batch_size=c["bs"],
-            learning_rate=c["lr"],
-            save_path=f"/home/CaoJiaxiang/pths/exp_{i}_lr{c['lr']}.pth",
-            log_file=f"exp_{i}.log"
-        )
-        Trainer(cfg).train()
+    main()
